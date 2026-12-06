@@ -1,0 +1,163 @@
+# Velvet Provider Pack CI workflow.
+#
+# Supply chain: every `uses:` is pinned to a full 40-char commit SHA (release tag
+# in the trailing comment), and every downloaded toolchain archive is fetched to
+# a file and SHA-256-verified before extraction. Toolchain pins mirror
+# getvelvet/velvet/.github/workflows/ci.yml.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MOONBIT_VERSION: "1.0.0-rc1+3c0520448"
+  MOONBIT_SHA256: "113527a9037fe12e463e6ac1e7698116bf703730243096328e4ac7e2774307c0"
+  MOONBIT_CORE_SHA256: "a3f7d82f1195e28ad9aad7b9b8b4cbca490cbf8146b306a376ea3beba4173751"
+  WASM_TOOLS_VERSION: "1.263.0"
+  WASM_TOOLS_SHA256: "21c036c1740a0552124c79c6e2170cb61c5b016005671a6d5bc06cf642165431"
+  WIT_BINDGEN_VERSION: "0.63.0"
+  WIT_BINDGEN_SHA256: "bf4efe883ab70d34a4740253911dda20caf895d58a003af58369506b04684cbe"
+
+jobs:
+  build-and-verify:
+    name: Build & verify provider components
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Check shell scripts and workflow action pins
+        run: |
+          set -euo pipefail
+          for script in build.sh build-component.sh package.sh scripts/sync-velvet-abi.sh; do
+            bash -n "$script"
+          done
+          python3 -I - <<'PY'
+          import pathlib, re
+          for wf in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              text = wf.read_text(encoding="utf-8")
+              for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", text, re.M):
+                  ref = m.group(1)
+                  if not re.search(r"@[0-9a-f]{40}$", ref):
+                      raise SystemExit(f"{wf} has non-40-char SHA pin in uses: {ref!r}")
+          print("  [ok] 40-char workflow action SHAs verified")
+          PY
+
+      - name: Install pinned MoonBit, wasm-tools, and wit-bindgen (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == x86_64 ]] || { echo "::error::digests below are for x86_64 archives"; exit 1; }
+          fetch() {
+            curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$3" "$1"
+            if ! printf '%s  %s\n' "$2" "$3" | sha256sum --check --strict --status -; then
+              echo "::error::SHA-256 mismatch for $1 (expected $2, got $(sha256sum "$3" | cut -d' ' -f1))"
+              exit 1
+            fi
+          }
+          dl="$RUNNER_TEMP/toolchain"
+          bin="$HOME/.local/bin"
+          moon_home="$HOME/.moon"
+          moon_ver="${MOONBIT_VERSION//+/%2B}"
+          mkdir -p "$dl" "$bin" "$moon_home/lib"
+
+          fetch "https://github.com/bytecodealliance/wasm-tools/releases/download/v$WASM_TOOLS_VERSION/wasm-tools-$WASM_TOOLS_VERSION-x86_64-linux.tar.gz" \
+            "$WASM_TOOLS_SHA256" "$dl/wasm-tools.tar.gz"
+          tar -xzf "$dl/wasm-tools.tar.gz" --no-same-owner --strip-components=1 -C "$bin" \
+            "wasm-tools-$WASM_TOOLS_VERSION-x86_64-linux/wasm-tools"
+
+          fetch "https://github.com/bytecodealliance/wit-bindgen/releases/download/v$WIT_BINDGEN_VERSION/wit-bindgen-$WIT_BINDGEN_VERSION-x86_64-linux.tar.gz" \
+            "$WIT_BINDGEN_SHA256" "$dl/wit-bindgen.tar.gz"
+          tar -xzf "$dl/wit-bindgen.tar.gz" --no-same-owner --strip-components=1 -C "$bin" \
+            "wit-bindgen-$WIT_BINDGEN_VERSION-x86_64-linux/wit-bindgen"
+
+          fetch "https://cli.moonbitlang.com/binaries/$moon_ver/moonbit-linux-x86_64.tar.gz" \
+            "$MOONBIT_SHA256" "$dl/moonbit.tar.gz"
+          fetch "https://cli.moonbitlang.com/cores/core-$moon_ver.tar.gz" \
+            "$MOONBIT_CORE_SHA256" "$dl/core.tar.gz"
+          tar -xzf "$dl/moonbit.tar.gz" --no-same-owner -C "$moon_home"
+          tar -xzf "$dl/core.tar.gz" --no-same-owner -C "$moon_home/lib"
+          ln -sfn moon "$moon_home/bin/moonx"
+          find "$moon_home/bin" -maxdepth 1 -type f -exec chmod +x {} +
+          chmod +x "$moon_home/bin/internal/tcc"
+          export PATH="$bin:$moon_home/bin:$PATH"
+          moon -C "$moon_home/lib/core" bundle --warn-list -a --all
+          moon -C "$moon_home/lib/core" bundle --warn-list -a --target wasm-gc --quiet
+          rm -rf "$dl"
+          printf '%s\n' "$bin" "$moon_home/bin" >> "$GITHUB_PATH"
+
+      - name: Build and package all components
+        run: |
+          set -euo pipefail
+          moon version --all
+          wasm-tools --version
+          wit-bindgen --version
+          ./build.sh
+          ./package.sh
+
+      - name: Verify components, archive layout, and SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          expected_prod=(comet nyaa premiumize realdebrid seadex torbox torrentio torz)
+          expected_v1=(premiumize-v1 realdebrid-v1)
+
+          for p in "${expected_prod[@]}"; do
+            test -s "dist/$p.component.wasm"
+            wasm-tools validate "dist/$p.component.wasm"
+          done
+          for p in "${expected_v1[@]}"; do
+            test -s "dist/v1/$p.component.wasm"
+            wasm-tools validate "dist/v1/$p.component.wasm"
+          done
+
+          (cd dist && sha256sum --check --strict SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+          python3 -I - dist <<'PY'
+          import pathlib, re, sys, tarfile
+
+          dist = pathlib.Path(sys.argv[1])
+          expected = [
+              "comet.component.wasm",
+              "nyaa.component.wasm",
+              "premiumize.component.wasm",
+              "realdebrid.component.wasm",
+              "seadex.component.wasm",
+              "torbox.component.wasm",
+              "torrentio.component.wasm",
+              "torz.component.wasm",
+          ]
+
+          # Verify SHA256SUMS.txt matches velvet-brain's strict parser format.
+          lines = [
+              l for l in (dist / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+              if l.strip()
+          ]
+          seen = []
+          for line in lines:
+              m = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9._-]+)", line)
+              assert m, f"SHA256SUMS.txt line does not match strict format: {line!r}"
+              seen.append(m.group(2))
+          assert seen == expected + ["velvet-provider-pack.tar.gz"], f"unexpected SHA256SUMS entries: {seen}"
+
+          # Verify tarball contains exactly the 8 shipping components + LICENSE as flat regular files.
+          with tarfile.open(dist / "velvet-provider-pack.tar.gz", "r:gz") as tf:
+              members = tf.getmembers()
+              names = []
+              for m in members:
+                  assert m.isfile(), f"non-regular entry in archive: {m.name!r}"
+                  assert "/" not in m.name and not m.name.startswith("."), f"non-flat path: {m.name!r}"
+                  names.append(m.name)
+              assert sorted(names) == sorted(expected + ["LICENSE"]), f"unexpected archive entries: {names}"
+          print("  [ok] Components, archive layout, and SHA256SUMS.txt verified")
+          PY

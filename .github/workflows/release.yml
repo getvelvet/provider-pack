@@ -1,0 +1,225 @@
+# Velvet Provider Pack release pipeline.
+#
+#   git tag v0.1.0 && git push origin v0.1.0        -> build --prod-only, package, publish GitHub Release
+#   Actions -> Release -> Run workflow (no tag)     -> dry run: build, verify, upload artifact, publish nothing
+#   Actions -> Release -> Run workflow (tag=vX.Y.Z) -> (re)publish an existing tag
+#
+# Release assets use stable filenames so Velvet Brain can verify them against
+# the sibling SHA256SUMS.txt automatically:
+#   velvet-brain plugin install https://github.com/getvelvet/provider-pack/releases/latest/download/velvet-provider-pack.tar.gz
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)publish, e.g. v0.1.0. Leave empty for a dry run."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag || 'push' }}
+  cancel-in-progress: false
+
+env:
+  MOONBIT_VERSION: "1.0.0-rc1+3c0520448"
+  MOONBIT_SHA256: "113527a9037fe12e463e6ac1e7698116bf703730243096328e4ac7e2774307c0"
+  MOONBIT_CORE_SHA256: "a3f7d82f1195e28ad9aad7b9b8b4cbca490cbf8146b306a376ea3beba4173751"
+  WASM_TOOLS_VERSION: "1.263.0"
+  WASM_TOOLS_SHA256: "21c036c1740a0552124c79c6e2170cb61c5b016005671a6d5bc06cf642165431"
+  WIT_BINDGEN_VERSION: "0.63.0"
+  WIT_BINDGEN_SHA256: "bf4efe883ab70d34a4740253911dda20caf895d58a003af58369506b04684cbe"
+
+jobs:
+  meta:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      ref: ${{ steps.meta.outputs.ref }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      publish: ${{ steps.meta.outputs.publish }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - id: meta
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag=""
+          publish=false
+          if [[ "$EVENT" == "push" ]]; then
+            tag="$REF_NAME"; publish=true
+          elif [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"; publish=true
+          fi
+
+          if [[ -n "$tag" ]]; then
+            tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+            [[ "$tag" =~ $tag_re ]] \
+              || { echo "::error::tag '$tag' is not canonical vMAJOR.MINOR.PATCH[-prerelease]"; exit 1; }
+            ref="refs/tags/$tag"
+            version="${tag#v}"
+          else
+            ref="$GITHUB_SHA"
+            version="0.0.0-dev.${GITHUB_SHA::7}"
+          fi
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          {
+            echo "ref=$ref"
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "publish=$publish"
+            echo "prerelease=$prerelease"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    name: Build & package provider pack
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+
+      - name: Install pinned MoonBit, wasm-tools, and wit-bindgen (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == x86_64 ]] || { echo "::error::digests below are for x86_64 archives"; exit 1; }
+          fetch() {
+            curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$3" "$1"
+            if ! printf '%s  %s\n' "$2" "$3" | sha256sum --check --strict --status -; then
+              echo "::error::SHA-256 mismatch for $1 (expected $2, got $(sha256sum "$3" | cut -d' ' -f1))"
+              exit 1
+            fi
+          }
+          dl="$RUNNER_TEMP/toolchain"
+          bin="$HOME/.local/bin"
+          moon_home="$HOME/.moon"
+          moon_ver="${MOONBIT_VERSION//+/%2B}"
+          mkdir -p "$dl" "$bin" "$moon_home/lib"
+
+          fetch "https://github.com/bytecodealliance/wasm-tools/releases/download/v$WASM_TOOLS_VERSION/wasm-tools-$WASM_TOOLS_VERSION-x86_64-linux.tar.gz" \
+            "$WASM_TOOLS_SHA256" "$dl/wasm-tools.tar.gz"
+          tar -xzf "$dl/wasm-tools.tar.gz" --no-same-owner --strip-components=1 -C "$bin" \
+            "wasm-tools-$WASM_TOOLS_VERSION-x86_64-linux/wasm-tools"
+
+          fetch "https://github.com/bytecodealliance/wit-bindgen/releases/download/v$WIT_BINDGEN_VERSION/wit-bindgen-$WIT_BINDGEN_VERSION-x86_64-linux.tar.gz" \
+            "$WIT_BINDGEN_SHA256" "$dl/wit-bindgen.tar.gz"
+          tar -xzf "$dl/wit-bindgen.tar.gz" --no-same-owner --strip-components=1 -C "$bin" \
+            "wit-bindgen-$WIT_BINDGEN_VERSION-x86_64-linux/wit-bindgen"
+
+          fetch "https://cli.moonbitlang.com/binaries/$moon_ver/moonbit-linux-x86_64.tar.gz" \
+            "$MOONBIT_SHA256" "$dl/moonbit.tar.gz"
+          fetch "https://cli.moonbitlang.com/cores/core-$moon_ver.tar.gz" \
+            "$MOONBIT_CORE_SHA256" "$dl/core.tar.gz"
+          tar -xzf "$dl/moonbit.tar.gz" --no-same-owner -C "$moon_home"
+          tar -xzf "$dl/core.tar.gz" --no-same-owner -C "$moon_home/lib"
+          ln -sfn moon "$moon_home/bin/moonx"
+          find "$moon_home/bin" -maxdepth 1 -type f -exec chmod +x {} +
+          chmod +x "$moon_home/bin/internal/tcc"
+          export PATH="$bin:$moon_home/bin:$PATH"
+          moon -C "$moon_home/lib/core" bundle --warn-list -a --all
+          moon -C "$moon_home/lib/core" bundle --warn-list -a --target wasm-gc --quiet
+          rm -rf "$dl"
+          printf '%s\n' "$bin" "$moon_home/bin" >> "$GITHUB_PATH"
+
+      - name: Build (--prod-only) and package
+        run: |
+          set -euo pipefail
+          moon version --all
+          wasm-tools --version
+          wit-bindgen --version
+          ./build.sh --prod-only
+          ./package.sh
+          (cd dist && sha256sum --check --strict SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: velvet-provider-pack
+          path: |
+            dist/velvet-provider-pack.tar.gz
+            dist/*.component.wasm
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: [meta, build]
+    if: needs.meta.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.meta.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: velvet-provider-pack
+          path: dist
+
+      - name: Verify staged release checksums
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check --strict SHA256SUMS.txt)
+
+      - name: Write release notes
+        run: |
+          set -euo pipefail
+          repo="https://github.com/$GITHUB_REPOSITORY"
+          dl="$repo/releases/download/$TAG"
+          cat > notes.md <<EOF
+          ## Install in Velvet Brain
+
+          Install all eight scraper and debrid plugins in one command (SHA-256 verified automatically via the sibling \`SHA256SUMS.txt\`):
+
+          \`\`\`sh
+          velvet-brain plugin install $dl/velvet-provider-pack.tar.gz
+          \`\`\`
+
+          Or always track the latest release:
+
+          \`\`\`sh
+          velvet-brain plugin install $repo/releases/latest/download/velvet-provider-pack.tar.gz
+          \`\`\`
+
+          Individual \`.component.wasm\` files are also attached if you only want specific plugins (for example, \`velvet-brain plugin install $dl/realdebrid.component.wasm\`).
+
+          All components in this pack are MIT-licensed.
+          EOF
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: Velvet Provider Pack ${{ needs.meta.outputs.tag }}
+          body_path: notes.md
+          generate_release_notes: true
+          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/velvet-provider-pack.tar.gz
+            dist/comet.component.wasm
+            dist/nyaa.component.wasm
+            dist/premiumize.component.wasm
+            dist/realdebrid.component.wasm
+            dist/seadex.component.wasm
+            dist/torbox.component.wasm
+            dist/torrentio.component.wasm
+            dist/torz.component.wasm
+            dist/SHA256SUMS.txt
